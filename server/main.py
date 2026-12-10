@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException
+from datetime import datetime, timedelta
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
-from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from pydantic import BaseModel, Field
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, forecast_catalog
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -54,6 +55,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Restocking: lead time in days by category (default used for unknown categories)
+CATEGORY_LEAD_TIMES = {
+    'Circuit Boards': 14,
+    'Sensors': 10,
+    'Actuators': 21,
+    'Controllers': 12,
+    'Power Supplies': 9,
+    'Mechanical': 7,
+    'Seals': 5,
+}
+DEFAULT_LEAD_TIME_DAYS = 14
+
+# In-memory store for submitted restocking orders (lost on restart)
+restocking_orders: list = []
 
 # Data models
 class InventoryItem(BaseModel):
@@ -120,6 +136,42 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int = Field(gt=0)
+    unit_cost: float = Field(ge=0)
+    lead_time_days: int = DEFAULT_LEAD_TIME_DAYS
+
+class RestockingRecommendation(RestockingOrderItem):
+    category: str
+    trend: str
+    quantity_on_hand: int
+    forecasted_demand: int
+    shortfall: int
+    total_cost: float
+
+class RestockingRecommendations(BaseModel):
+    budget: float
+    items: List[RestockingRecommendation]
+    total_cost: float
+    remaining_budget: float
+
+class CreateRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+    budget: float = Field(ge=0)
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockingOrderItem]
+    total_cost: float
+    budget: float
+    order_date: str
+    lead_time_days: int
+    expected_delivery: str
+    status: str = "Submitted"
+
 # API endpoints
 @app.get("/")
 def root():
@@ -165,6 +217,81 @@ def get_order(order_id: str):
 def get_demand_forecasts():
     """Get demand forecasts"""
     return demand_forecasts
+
+def build_restocking_candidates() -> list:
+    """Join forecasts with inventory (preferred) or the forecast catalog, keeping SKUs with a shortfall"""
+    inventory_by_sku = {item["sku"]: item for item in inventory_items}
+    catalog_by_sku = {item["sku"]: item for item in forecast_catalog}
+    candidates = []
+    for forecast in demand_forecasts:
+        ref = inventory_by_sku.get(forecast["item_sku"]) or catalog_by_sku.get(forecast["item_sku"])
+        if not ref:
+            continue
+        shortfall = forecast["forecasted_demand"] - ref["quantity_on_hand"]
+        if shortfall <= 0:
+            continue
+        candidates.append({
+            "sku": forecast["item_sku"],
+            "name": forecast["item_name"],
+            "category": ref["category"],
+            "trend": forecast["trend"],
+            "unit_cost": ref["unit_cost"],
+            "quantity_on_hand": ref["quantity_on_hand"],
+            "forecasted_demand": forecast["forecasted_demand"],
+            "shortfall": shortfall,
+            "lead_time_days": CATEGORY_LEAD_TIMES.get(ref["category"], DEFAULT_LEAD_TIME_DAYS),
+        })
+    # Increasing trend first, then largest shortfall
+    candidates.sort(key=lambda c: (c["trend"] != "increasing", -c["shortfall"]))
+    return candidates
+
+@app.get("/api/restocking/recommendations", response_model=RestockingRecommendations)
+def get_restocking_recommendations(budget: float = Query(0, ge=0)):
+    """Recommend items to restock from the demand forecast, filling in priority order until the budget is spent"""
+    remaining = budget
+    items = []
+    for c in build_restocking_candidates():
+        if c["unit_cost"] <= 0:
+            qty = c["shortfall"]
+        else:
+            qty = min(c["shortfall"], int(remaining // c["unit_cost"]))
+        if qty <= 0:
+            continue
+        cost = round(qty * c["unit_cost"], 2)
+        remaining = round(remaining - cost, 2)
+        items.append({**c, "quantity": qty, "total_cost": cost})
+    total = round(sum(i["total_cost"] for i in items), 2)
+    return {"budget": budget, "items": items, "total_cost": total, "remaining_budget": round(budget - total, 2)}
+
+@app.post("/api/restocking-orders", response_model=RestockingOrder, status_code=201)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order; lead time is the longest among its items"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+    total = round(sum(i.quantity * i.unit_cost for i in request.items), 2)
+    if total > request.budget:
+        raise HTTPException(status_code=400, detail="Order total exceeds budget")
+    lead_time = max(i.lead_time_days for i in request.items)
+    now = datetime.now()
+    number = len(restocking_orders) + 1
+    order = {
+        "id": str(number),
+        "order_number": f"RST-{now.year}-{number:04d}",
+        "items": [i.model_dump() for i in request.items],
+        "total_cost": total,
+        "budget": request.budget,
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "lead_time_days": lead_time,
+        "expected_delivery": (now + timedelta(days=lead_time)).strftime("%Y-%m-%dT%H:%M:%S"),
+        "status": "Submitted",
+    }
+    restocking_orders.append(order)
+    return order
+
+@app.get("/api/restocking-orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get submitted restocking orders, newest first"""
+    return list(reversed(restocking_orders))
 
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():
