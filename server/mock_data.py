@@ -23,6 +23,9 @@ orders = load_json_file('orders.json')
 demand_forecasts = load_json_file('demand_forecasts.json')
 backlog_items = load_json_file('backlog_items.json')
 
+# Reference data (cost, category, stock) for forecasted SKUs missing from inventory
+forecast_catalog = load_json_file('forecast_catalog.json')
+
 # Load spending data
 spending_data = load_json_file('spending.json')
 spending_summary = spending_data['spending_summary']
